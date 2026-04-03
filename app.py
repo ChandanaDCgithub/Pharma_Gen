@@ -3,6 +3,10 @@ import re
 import os
 import google.generativeai as genai
 from fpdf import FPDF  # For PDF generation
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 # Check if running in Google Colab
 try:
@@ -21,8 +25,14 @@ def download_pdf_in_colab(pdf_path):
     return pdf_path
 
 # --- Configuration ---
-# Gemini API Model
-GEMINI_MODEL_NAME = "gemini-1.5-flash-latest"  # Or "gemini-1.5-pro-latest"
+# Gemini API Models (fallback priorities)
+GEMINI_MODEL_FALLBACKS = [
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-pro-latest"
+]
+GEMINI_MODEL_NAME = GEMINI_MODEL_FALLBACKS[0]
 
 # Language mapping for translation
 LANG_CODES = {
@@ -41,20 +51,53 @@ API_KEY = os.environ.get("GEMINI_API_KEY", "")
 if not API_KEY:
     print("\n" + "="*50)
     print("No Gemini API key found in environment variables.")
-    print("You can set it permanently with: export GEMINI_API_KEY='your-key-here'")
+    print("You can set it permanently with:")
+    if os.name == 'nt':
+        print("set GEMINI_API_KEY=your-key-here")
+    else:
+        print("export GEMINI_API_KEY='your-key-here'")
     API_KEY = input("Please enter your Gemini API key: ").strip()
+    if API_KEY:
+        os.environ["GEMINI_API_KEY"] = API_KEY
+        print("API key set for this session.")
     print("="*50 + "\n")
 
 gemini_client = None
-try:
-    genai.configure(api_key=API_KEY)
-    gemini_client = genai.GenerativeModel(GEMINI_MODEL_NAME)
-    print(f"Gemini API client initialized with model: {GEMINI_MODEL_NAME}")
-except Exception as e:
-    print(f"Error initializing Gemini model: {e}")
-    print("Please check if the model name is correct and your API key is valid.")
+current_model_index = 0
+
+def init_gemini_client(model_name=None):
+    global gemini_client, current_model_index, GEMINI_MODEL_NAME
+    try:
+        if model_name:
+            GEMINI_MODEL_NAME = model_name
+        else:
+            GEMINI_MODEL_NAME = GEMINI_MODEL_FALLBACKS[current_model_index]
+
+        genai.configure(api_key=API_KEY)
+        gemini_client = genai.GenerativeModel(GEMINI_MODEL_NAME)
+        print(f"Gemini API client initialized with model: {GEMINI_MODEL_NAME}")
+        return True
+    except Exception as e:
+        print(f"Error initializing Gemini model {GEMINI_MODEL_NAME}: {e}")
+        return False
+
+# Try initial models in list until one works
+for i, model in enumerate(GEMINI_MODEL_FALLBACKS):
+    current_model_index = i
+    if init_gemini_client(model):
+        break
 
 # --- Helper Functions ---
+def _switch_to_next_model():
+    global current_model_index
+    if current_model_index < len(GEMINI_MODEL_FALLBACKS) - 1:
+        current_model_index += 1
+        new_model = GEMINI_MODEL_FALLBACKS[current_model_index]
+        print(f"Switching Gemini model to fallback: {new_model}")
+        if init_gemini_client(new_model):
+            return True
+    return False
+
 def gemini_translate(text, src_lang_code, tgt_lang_code, temp=0.1):
     """Translates text using Gemini."""
     if gemini_client is None:
@@ -111,8 +154,14 @@ def get_gemini_response(prompt_text, chat_history=None, temp=0.7):
         error_detail = str(e).lower()
         if "401" in error_detail or "unauthorized" in error_detail:
             return f"Error: Unauthorized. Check your API key. {e}"
+
         if "429" in error_detail or "quota" in error_detail:
+            # If quota/rate limit issue, try switching model automatically
+            if _switch_to_next_model():
+                print("Retrying using fallback model after rate limit error...")
+                return get_gemini_response(prompt_text, chat_history, temp)
             return f"Error: Rate limit exceeded. Try again later. {e}"
+
         return f"Error communicating with Gemini API: {e}"
 
 class PDFReport(FPDF):
@@ -245,9 +294,20 @@ def process_chat(message, history, state):
     """Process user messages and generate responses."""
     if history is None:
         history = []
+    else:
+        normalized_history = []
+        for item in history:
+            if isinstance(item, dict) and "role" in item and "content" in item:
+                normalized_history.append(item)
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                normalized_history.append({"role": item[0], "content": item[1]})
+            else:
+                # Fallback: preserve the message as assistant text
+                normalized_history.append({"role": "assistant", "content": str(item)})
+        history = normalized_history
     
-    # Add user message to history
-    history.append([message, ""])
+    # Add user message to history in the new Gradio message format
+    history.append({"role": "user", "content": message})
     
     try:
         current_stage = state["stage"]
@@ -306,17 +366,36 @@ def process_chat(message, history, state):
             translated_summary += f"**{gemini_translate('Safety', 'en', user_lang_code)}:** {translated_safety}\n\n"
         
         # Process based on current stage
+        # First, add user message to chat history (for all stages except language selection)
+        if current_stage != CHAT_STAGE_ASK_LANGUAGE:
+            if not (history and history[-1].get("role") == "user"):
+                history.append({"role": "user", "content": message.strip()})
+        
         if current_stage == CHAT_STAGE_ASK_LANGUAGE:
-            selected_language = message.strip().title()
+            selected_language = message.strip()
             
-            if selected_language in LANG_CODES:
-                state["language"] = selected_language
-                state["lang_code"] = LANG_CODES[selected_language]
+            # Try exact match first (case-insensitive)
+            matched_language = None
+            for lang in LANG_CODES:
+                if lang.lower() == selected_language.lower():
+                    matched_language = lang
+                    break
+            
+            # If no exact match, try partial matching
+            if not matched_language:
+                for lang in LANG_CODES:
+                    if lang.lower().startswith(selected_language.lower()):
+                        matched_language = lang
+                        break
+            
+            if matched_language:
+                state["language"] = matched_language
+                state["lang_code"] = LANG_CODES[matched_language]
                 state["stage"] = CHAT_STAGE_ASK_SYMPTOMS
                 user_lang_code = state["lang_code"]
                 
                 # First create the English version for our records
-                welcome_message_en = f"Thank you. Your selected language is {selected_language}."
+                welcome_message_en = f"Thank you. Your selected language is {matched_language}."
                 next_prompt_en = "Please describe your symptoms."
                 bot_response_en = f"{welcome_message_en}\n\n{next_prompt_en}"
                 
@@ -328,34 +407,83 @@ def process_chat(message, history, state):
                 # Add to chat history
                 state["gemini_chat_history_manual"].append({
                     "role": "user", 
-                    "parts": [{"text": f"User selected language: {selected_language}"}]
+                    "parts": [{"text": f"User selected language: {matched_language}"}]
                 })
                 state["gemini_chat_history_manual"].append({
                     "role": "model", 
                     "parts": [{"text": bot_response_en}]
                 })
             else:
-                available_languages = ", ".join(sorted(LANG_CODES.keys()))
-                error_message_en = f"Sorry, '{message}' is not a supported language. Please select from: {available_languages}"
-                bot_response_en = error_message_en
-                # Don't translate error messages about language selection
-                bot_response_user_lang = error_message_en
+                # Invalid language - ask them again instead of treating as symptoms
+                available_langs = ", ".join(list(LANG_CODES.keys())[:10]) + ", ... and more"
+                bot_response_en = f"I didn't recognize '{selected_language}' as a language. Available languages include: {available_langs}\n\nPlease select a valid language."
+                bot_response_user_lang = bot_response_en
+                # Stay in language selection stage - don't advance
         
         elif current_stage == CHAT_STAGE_ASK_SYMPTOMS:
             if not user_lang_code:
                 bot_response_en = "Error: Language not set. Please start over."
                 bot_response_user_lang = bot_response_en
                 state = initialize_chat_state()
-            elif not message.strip():
-                bot_response_en = "Please describe your symptoms so I can assist you."
-                bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
             else:
-                state["symptoms_user_lang"] = message.strip()
-                state["symptoms_en"] = user_message_en
-                state["stage"] = CHAT_STAGE_ASK_ALLERGIES
+                # FIRST: Check if user is trying to change language
+                selected_language = message.strip()
+                matched_language = None
                 
-                bot_response_en = "Thank you for sharing your symptoms. Do you have any known allergies? If none, please say 'None'."
-                bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
+                message_lower = selected_language.lower()
+                for keyword in ["switch to", "change to", "use", "language:", "select"]:
+                    if keyword in message_lower:
+                        parts = message_lower.split(keyword)
+                        if len(parts) > 1:
+                            potential_lang = parts[-1].strip().replace("language", "").replace(".", "").strip()
+                            for lang in LANG_CODES:
+                                if lang.lower() == potential_lang or lang.lower().startswith(potential_lang):
+                                    matched_language = lang
+                                    break
+                            if matched_language:
+                                break
+                
+                if not matched_language:
+                    for lang in LANG_CODES:
+                        if lang.lower() == selected_language.lower():
+                            matched_language = lang
+                            break
+                    if not matched_language:
+                        for lang in LANG_CODES:
+                            if lang.lower().startswith(selected_language.lower()):
+                                matched_language = lang
+                                break
+                
+                # If language switch detected, reset to symptoms in new language
+                if matched_language and matched_language != state.get("language"):
+                    state["language"] = matched_language
+                    state["lang_code"] = LANG_CODES[matched_language]
+                    user_lang_code = state["lang_code"]
+                    
+                    bot_response_en = f"Language switched to {matched_language}."
+                    bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
+                    next_prompt_en = "Please describe your symptoms."
+                    next_prompt = gemini_translate(next_prompt_en, "en", user_lang_code)
+                    bot_response_user_lang = f"{bot_response_user_lang}\n\n{next_prompt}"
+                else:
+                    # Now check healthcare keywords for actual symptoms
+                    healthcare_keywords = ["symptom", "disease", "medicine", "drug", "allerg", "treatment", "diagnosis", "health", "medical", "pain", "sick", "hospital", "doctor", "prescription", "condition", "illness", "infection", "vaccine", "blood", "cancer", "diabetes", "headache", "fever", "cough", "cold", "asthma", "pressure", "thyroid", "bone", "muscle", "joint", "wound", "injury", "bleed", "swelling", "ache", "itch", "rash", "nausea", "vomit", "diarrhea", "constipation", "stomach", "heart", "liver", "kidney", "lung", "brain", "skin", "hair", "nail", "diet", "nutrition", "exercise", "sleep", "stress", "anxiety", "depression"]
+                    
+                    is_healthcare_input = any(keyword in message_lower for keyword in healthcare_keywords)
+                    
+                    if not is_healthcare_input and message.strip():
+                        bot_response_en = "Please describe your HEALTH SYMPTOMS (e.g., headache, fever, pain). I only help with medical-related questions."
+                        bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
+                    elif not message.strip():
+                        bot_response_en = "Please describe your symptoms."
+                        bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
+                    else:
+                        state["symptoms_user_lang"] = message.strip()
+                        state["symptoms_en"] = user_message_en
+                        state["stage"] = CHAT_STAGE_ASK_ALLERGIES
+                        
+                        bot_response_en = "Thank you for sharing your symptoms. Do you have any known allergies? If none, please say 'None'."
+                        bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
                 
                 # Add to chat history
                 state["gemini_chat_history_manual"].append({
@@ -373,9 +501,61 @@ def process_chat(message, history, state):
                 bot_response_user_lang = bot_response_en
                 state = initialize_chat_state()
             else:
-                state["allergies_user_lang"] = message.strip()
-                state["allergies_en"] = user_message_en
-                state["stage"] = CHAT_STAGE_GENERATE_RESPONSE
+                # Check if user is trying to change language by typing a language name
+                selected_language = message.strip()
+                matched_language = None
+                
+                # Try to extract language name from phrases like "switch to english", "change to hindi", etc.
+                message_lower = selected_language.lower()
+                for keyword in ["switch to", "change to", "use", "language:", "select"]:
+                    if keyword in message_lower:
+                        # Extract the part after the keyword
+                        parts = message_lower.split(keyword)
+                        if len(parts) > 1:
+                            potential_lang = parts[-1].strip().replace("language", "").replace(".", "").strip()
+                            # Try to match this extracted language
+                            for lang in LANG_CODES:
+                                if lang.lower() == potential_lang or lang.lower().startswith(potential_lang):
+                                    matched_language = lang
+                                    break
+                            if matched_language:
+                                break
+                
+                # If not found in phrases, try direct match
+                if not matched_language:
+                    # Try exact match first (case-insensitive)
+                    for lang in LANG_CODES:
+                        if lang.lower() == selected_language.lower():
+                            matched_language = lang
+                            break
+                    
+                    # If no exact match, try partial matching
+                    if not matched_language:
+                        for lang in LANG_CODES:
+                            if lang.lower().startswith(selected_language.lower()):
+                                matched_language = lang
+                                break
+                
+                if matched_language and matched_language != state.get("language"):
+                    # User is changing language
+                    state["language"] = matched_language
+                    state["lang_code"] = LANG_CODES[matched_language]
+                    user_lang_code = state["lang_code"]
+                    
+                    welcome_message_en = f"Language changed to {matched_language}."
+                    next_prompt_en = f"Your previous symptoms were: {state.get('symptoms_en', 'N/A')}\n\nDo you have any allergies?"
+                    bot_response_en = f"{welcome_message_en}\n\n{next_prompt_en}"
+                    
+                    welcome_message = gemini_translate(welcome_message_en, "en", user_lang_code)
+                    next_prompt = gemini_translate(next_prompt_en, "en", user_lang_code)
+                    bot_response_user_lang = f"{welcome_message}\n\n{next_prompt}"
+                elif not message.strip():
+                    bot_response_en = "Please provide your allergies information. If none, say 'None'."
+                    bot_response_user_lang = gemini_translate(bot_response_en, "en", user_lang_code)
+                else:
+                    state["allergies_user_lang"] = message.strip()
+                    state["allergies_en"] = user_message_en
+                    state["stage"] = CHAT_STAGE_GENERATE_RESPONSE
                 
                 # Add to chat history
                 state["gemini_chat_history_manual"].append({
@@ -388,13 +568,10 @@ def process_chat(message, history, state):
                 processing_message = gemini_translate(processing_message_en, "en", user_lang_code)
                 
                 # Update history with processing message
-                if history and len(history) > 0:
-                    if isinstance(history[-1], list) and len(history[-1]) >= 2:
-                        history[-1][1] = processing_message
-                    else:
-                        history.append([message, processing_message])
+                if history and history[-1].get("role") == "assistant":
+                    history[-1]["content"] = processing_message
                 else:
-                    history = [[message, processing_message]]
+                    history.append({"role": "assistant", "content": processing_message})
                 
                 # Generate diagnosis and drug concept
                 symptoms = state["symptoms_en"]
@@ -488,40 +665,93 @@ def process_chat(message, history, state):
                 state["translated_summary"] = translated_summary
         
         elif current_stage == CHAT_STAGE_GENERAL_QNA:
-            # Add user question to history
-            state["gemini_chat_history_manual"].append({
-                "role": "user", 
-                "parts": [{"text": user_message_en}]
-            })
+            # FIRST: Check if user is trying to switch language
+            selected_language = message.strip()
+            matched_language = None
             
-            # Show a processing message in the user's language while generating the response
-            processing_message_en = "I'm thinking about your question..."
-            processing_message = gemini_translate(processing_message_en, "en", user_lang_code)
+            # Try to extract language name from phrases like "switch to english", "change to hindi", etc.
+            message_lower = selected_language.lower()
+            for keyword in ["switch to", "change to", "use", "language:", "select", "change language"]:
+                if keyword in message_lower:
+                    # Extract the part after the keyword
+                    parts = message_lower.split(keyword)
+                    if len(parts) > 1:
+                        potential_lang = parts[-1].strip().replace("language", "").replace(".", "").strip()
+                        # Try to match this extracted language
+                        for lang in LANG_CODES:
+                            if lang.lower() == potential_lang or lang.lower().startswith(potential_lang):
+                                matched_language = lang
+                                break
+                        if matched_language:
+                            break
             
-            # Update history with processing message
-            if history and len(history) > 0:
-                if isinstance(history[-1], list) and len(history[-1]) >= 2:
-                    history[-1][1] = processing_message
-                else:
-                    history.append([message, processing_message])
+            # If language switch detected, reset to symptoms stage in new language
+            if matched_language and matched_language != state.get("language"):
+                state["language"] = matched_language
+                state["lang_code"] = LANG_CODES[matched_language]
+                state["stage"] = CHAT_STAGE_ASK_SYMPTOMS
+                user_lang_code = state["lang_code"]
+                
+                # Reset symptoms and allergies for fresh diagnosis in new language
+                state["symptoms_user_lang"] = None
+                state["symptoms_en"] = None
+                state["allergies_user_lang"] = None
+                state["allergies_en"] = None
+                
+                welcome_message_en = f"Language switched to {matched_language}. Let's start fresh with a new diagnosis in this language."
+                next_prompt_en = "Please describe your symptoms."
+                bot_response_en = f"{welcome_message_en}\n\n{next_prompt_en}"
+                
+                welcome_message = gemini_translate(welcome_message_en, "en", user_lang_code)
+                next_prompt = gemini_translate(next_prompt_en, "en", user_lang_code)
+                bot_response_user_lang = f"{welcome_message}\n\n{next_prompt}"
             else:
-                history = [[message, processing_message]]
-            
-            # Generate response to follow-up question
-            context = f"""
-            Previous symptoms: {state.get('symptoms_en', 'None')}
-            Previous allergies: {state.get('allergies_en', 'None')}
-            Previous diagnosis and drug concept: {state.get('drug_concept_full_en', 'None')}
-            
-            User question: {user_message_en}
-            
-            Respond in a clear, concise way that would be easy to translate to another language.
-            """
-            
-            qna_response = get_gemini_response(context)
-            
-            bot_response_en = qna_response
-            bot_response_user_lang = gemini_translate(qna_response, "en", user_lang_code)
+                # Continue normal Q&A flow
+                # Add user question to history ONLY if not a language switch
+                state["gemini_chat_history_manual"].append({
+                    "role": "user", 
+                    "parts": [{"text": user_message_en}]
+                })
+                
+                # Show a processing message in the user's language while generating the response
+                processing_message_en = "I'm thinking about your question..."
+                processing_message = gemini_translate(processing_message_en, "en", user_lang_code)
+                
+                # Update history with processing message
+                if history and history[-1].get("role") == "assistant":
+                    history[-1]["content"] = processing_message
+                else:
+                    history.append({"role": "assistant", "content": processing_message})
+                
+                # Generate response to follow-up question
+                # STRICT: Only answer healthcare-related questions
+                healthcare_keywords = ["symptom", "disease", "medicine", "drug", "allerg", "treatment", "diagnosis", "health", "medical", "pain", "sick", "hospital", "doctor", "prescription", "condition", "illness", "infection", "vaccine", "blood", "cancer", "diabetes", "headache", "fever", "cough", "cold", "asthma", "pressure", "thyroid", "bone", "muscle", "joint", "wound", "injury", "bleed", "swelling", "ache", "itch", "rash", "nausea", "vomit", "diarrhea", "constipation", "stomach", "heart", "liver", "kidney", "lung", "brain", "skin", "hair", "nail", "diet", "nutrition", "exercise", "sleep", "stress", "anxiety", "depression", "therapy", "vaccine", "vaccine", "virus", "bacteria", "fungal"]
+                
+                # Check if question is healthcare-related
+                question_lower = user_message_en.lower()
+                is_healthcare_question = any(keyword in question_lower for keyword in healthcare_keywords)
+                
+                if not is_healthcare_question:
+                    # Reject non-healthcare questions
+                    qna_response = "I'm a healthcare chatbot. I only answer healthcare-related questions. Please ask me about symptoms, diseases, medications, treatments, or other medical topics."
+                else:
+                    # Healthcare question - proceed normally
+                    context = f"""
+                You are a healthcare AI assistant. Answer ONLY healthcare and medical-related questions. If a question is not about healthcare, medicine, symptoms, or medical topics, refuse to answer and say "I'm a healthcare chatbot. I only answer healthcare-related questions."
+                
+                Previous medical context (if available):
+                - Symptoms: {state.get('symptoms_en', 'None')}
+                - Allergies: {state.get('allergies_en', 'None')}
+                - Diagnosis: {state.get('drug_concept_full_en', 'None')}
+                
+                User question: {user_message_en}
+                
+                Respond in a clear, concise way that would be easy to translate to another language.
+                """
+                    qna_response = get_gemini_response(context)
+                
+                bot_response_en = qna_response
+                bot_response_user_lang = gemini_translate(qna_response, "en", user_lang_code)
             
             # Add to chat history
             state["gemini_chat_history_manual"].append({
@@ -530,14 +760,11 @@ def process_chat(message, history, state):
             })
         
         # Always use the translated response in the user's language for the chat interface
-        # This ensures all bot responses appear in the user's chosen language
-        if history and len(history) > 0:
-            if isinstance(history[-1], list) and len(history[-1]) >= 2:
-                history[-1][1] = bot_response_user_lang
-            else:
-                history.append([message, bot_response_user_lang])
+        # Ensure bot response is appended to history
+        if history and history[-1].get("role") == "assistant":
+            history[-1]["content"] = bot_response_user_lang
         else:
-            history = [[message, bot_response_user_lang]]
+            history.append({"role": "assistant", "content": bot_response_user_lang})
         
         return history, english_summary, translated_summary, state
     
@@ -546,20 +773,18 @@ def process_chat(message, history, state):
         error_message = f"An error occurred: {e}. Please try again or restart the conversation."
         
         # Update history with error message
-        if history and len(history) > 0:
-            if isinstance(history[-1], list) and len(history[-1]) >= 2:
-                history[-1][1] = error_message
-            else:
-                history.append([message, error_message])
+        if history and history[-1].get("role") == "assistant":
+            history[-1]["content"] = error_message
         else:
-            history = [[message, error_message]]
+            history.append({"role": "assistant", "content": error_message})
         
         return history, f"Error: {error_message}", f"Error: {error_message}", initialize_chat_state()
 
 # --- Gradio Interface ---
 def create_interface():
-    with gr.Blocks(theme=gr.themes.Soft(primary_hue="indigo", secondary_hue="cyan"), 
-                  css="""
+    with gr.Blocks() as demo:
+        theme = gr.themes.Soft(primary_hue="indigo", secondary_hue="cyan")
+        css = """
                   .gradio-container {
                       background: linear-gradient(135deg, #0f0c29, #302b63, #24243e);
                       color: white;
@@ -656,7 +881,7 @@ def create_interface():
                       overflow: hidden;
                       box-shadow: 0 5px 15px rgba(0, 0, 0, 0.2);
                   }
-                  """) as demo:
+                  """
         
         # Header with animated glow effect
         gr.HTML("""
@@ -694,7 +919,6 @@ def create_interface():
             with gr.Column(scale=3, elem_classes="chatbot-container"):
                 chatbot = gr.Chatbot(
                     height=500,
-                    bubble_full_width=False,
                     show_label=False,
                     elem_id="pharma-chat",
                     elem_classes="chatbot-message"
@@ -817,14 +1041,14 @@ def create_interface():
         </div>
         """)
     
-    return demo
+    return demo, theme, css
 
 # Launch the app
 if __name__ == "__main__":
-    demo = create_interface()
+    demo, theme, css = create_interface()
     if IN_COLAB:
         # In Colab, always use share=True to get a public URL
-        demo.launch(share=True, debug=True)
+        demo.launch(share=True, debug=True, theme=theme, css=css, server_port=7860)
     else:
         # For local development
-        demo.launch(share=True)
+        demo.launch(share=True, theme=theme, css=css, server_port=7860)
