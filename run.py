@@ -75,8 +75,8 @@ def main():
     print("Starting PharmaGPT...")
     try:
         from app import create_interface
-        demo = create_interface()
-        demo.launch(share=True)
+        demo, theme, css = create_interface()
+        demo.launch(share=True, theme=theme, css=css, server_port=7860)
     except Exception as e:
         print(f"Error starting PharmaGPT: {e}")
         print("Please check the error message and try again.")
